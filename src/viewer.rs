@@ -1,8 +1,10 @@
 use std::io::stdout;
 use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::config::Config;
 use crate::stream;
 
 use ratatui::crossterm::event::{
@@ -12,13 +14,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::{event, execute};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 const TICK_RATE: Duration = Duration::from_millis(500);
-const SAMPLE_DIR: &str = "/Users/yultao/Pictures/Photos Library.photoslibrary/originals";
 /// Text rows inside the conversation list, the prompt, and the path list.
 const BOX_LINES: u16 = 6;
 /// Outer height of those boxes, including the border.
@@ -31,7 +32,7 @@ const CYAN_DIM: Color = Color::Rgb(14, 78, 110);
 const MAGENTA: Color = Color::Rgb(192, 132, 252);
 const HUD: Color = Color::Rgb(125, 166, 196);
 
-pub fn main() -> std::io::Result<()> {
+pub fn main(config: Config) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     // Ask the terminal to tell Ctrl+M apart from Enter. Many terminals still send both as Enter.
     let _ = execute!(
@@ -40,7 +41,7 @@ pub fn main() -> std::io::Result<()> {
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
     );
 
-    let app_result = App::new().run(&mut terminal);
+    let app_result = App::new(config).run(&mut terminal);
 
     let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture);
     ratatui::restore();
@@ -156,7 +157,7 @@ struct App {
     next_conversation: u32,
     conv_scroll: u16,
     cursor_on: bool,
-    root: String,
+    config: Config,
     /// When false, Enter stores the prompt and does not call the server.
     live: bool,
     models: Vec<stream::RemoteModel>,
@@ -167,14 +168,13 @@ struct App {
     models_rx: Option<Receiver<Result<Vec<stream::RemoteModel>, String>>>,
     chat: Option<ChatStream>,
     hits: Hits,
+    notice: Option<String>,
 }
 
 impl App {
-    fn new() -> Self {
-        Self::with_root(SAMPLE_DIR)
-    }
-
-    fn with_root(root: impl Into<String>) -> Self {
+    fn new(config: Config) -> Self {
+        let live = !config.offline;
+        let preferred = config.model.clone();
         let mut app = Self {
             running: true,
             focus: Focus::Prompt,
@@ -184,8 +184,8 @@ impl App {
             next_conversation: 2,
             conv_scroll: 0,
             cursor_on: true,
-            root: root.into(),
-            live: true,
+            config,
+            live,
             models: Vec::new(),
             model_index: 0,
             models_open: false,
@@ -194,8 +194,28 @@ impl App {
             models_rx: None,
             chat: None,
             hits: Hits::default(),
+            notice: None,
         };
+        if let Some(model) = preferred {
+            app.models = vec![stream::RemoteModel {
+                id: model.clone(),
+                name: model,
+            }];
+        }
+        if app.config.roots.is_empty() {
+            app.notice = Some("Set --root to preview and open photos.".to_string());
+        }
         app
+    }
+
+    fn with_root(root: impl Into<String>) -> Self {
+        let root = root.into();
+        Self::new(Config {
+            api_base: Config::default_api().into(),
+            roots: vec![Path::new(&root).to_path_buf()],
+            model: None,
+            offline: false,
+        })
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
@@ -363,16 +383,22 @@ impl App {
         } else {
             ("● LIVE ", CYAN)
         };
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(format!(" [Model: {model}] "), Style::new().fg(HUD)),
             Span::styled(mark, Style::new().fg(color).bold()),
-        ])
-        .right_aligned()
+        ];
+        if let Some(notice) = &self.notice {
+            spans.push(Span::styled(
+                format!(" {notice} "),
+                Style::new().fg(MAGENTA),
+            ));
+        }
+        Line::from(spans).right_aligned()
     }
 
     fn help_line(&self) -> Line<'static> {
         Line::from(Span::styled(
-            " Tab: Focus │ Ctrl+G: Model │ Ctrl+N: New │ ↑↓: Select │ Shift+Enter: New line │ Enter: Send │ Ctrl+C: Quit ",
+            " Tab: Focus │ Ctrl+G: Model │ Ctrl+N: New │ ↑↓: Select │ Enter: Send/Open │ Ctrl+O: Open │ Shift+Enter: New line │ Ctrl+C: Quit ",
             Style::new().fg(HUD),
         ))
         .centered()
@@ -592,8 +618,9 @@ impl App {
 
     fn render_paths(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Paths;
-        let block = panel("Image Paths", focused)
-            .title(Line::from(format!(" {} ", self.root)).right_aligned());
+        let root_label = self.config.display_root();
+        let block = panel("Candidates", focused)
+            .title(Line::from(format!(" {root_label} ")).right_aligned());
         let inner = block.inner(area);
         frame.render_widget(block, area);
         self.hits.paths = area;
@@ -601,9 +628,13 @@ impl App {
             return;
         }
         if self.active().pictures.is_empty() {
+            let empty = if self.config.roots.is_empty() {
+                "Set --root, then ask in natural language.".to_string()
+            } else {
+                "No candidates yet — describe the photo you want.".to_string()
+            };
             frame.render_widget(
-                Paragraph::new(format!("No images in {}", self.root))
-                    .style(Style::new().fg(HUD).bg(VOID)),
+                Paragraph::new(empty).style(Style::new().fg(HUD).bg(VOID)),
                 inner,
             );
             return;
@@ -679,6 +710,7 @@ impl App {
             KeyCode::Char('c') if ctrl => self.running = false,
             KeyCode::Char('n') if ctrl => self.new_conversation(),
             KeyCode::Char('m' | 'g') if ctrl => self.open_models(),
+            KeyCode::Char('o') if ctrl => self.open_selected(),
             KeyCode::Char('j') if ctrl && self.focus == Focus::Prompt => self.insert_char('\n'),
             KeyCode::Enter if self.models_open => self.models_open = false,
             KeyCode::Enter
@@ -687,6 +719,9 @@ impl App {
                         || key.modifiers.contains(KeyModifiers::ALT)) =>
             {
                 self.insert_char('\n');
+            }
+            KeyCode::Enter if matches!(self.focus, Focus::Paths | Focus::Image) => {
+                self.open_selected();
             }
             KeyCode::Enter if self.focus == Focus::Prompt => self.submit(),
             KeyCode::Char('f') if ctrl => {
@@ -1071,7 +1106,12 @@ impl App {
             sent_at,
         });
         let (tx, rx) = mpsc::channel();
-        stream::spawn(self.model_id().to_string(), history, tx);
+        stream::spawn(
+            self.config.api_base.clone(),
+            self.model_id().to_string(),
+            history,
+            tx,
+        );
         self.chat = Some(ChatStream {
             rx,
             conversation,
@@ -1115,8 +1155,28 @@ impl App {
     }
 
     fn load_sample_paths(&mut self) {
-        let paths = sample_image_paths(&self.root);
+        let root = self.config.display_root();
+        let paths = self.config.filter_allowed_paths(sample_image_paths(&root));
         self.replace_pictures(paths);
+    }
+
+    fn open_selected(&mut self) {
+        let Some(path) = self.selected_picture().map(|picture| picture.path.clone()) else {
+            self.notice = Some("No candidate selected.".to_string());
+            return;
+        };
+        let Some(allowed) = self.config.allow_path(&path) else {
+            self.notice = Some("Path outside --root/--allow.".to_string());
+            return;
+        };
+        match open_external(&allowed) {
+            Ok(()) => {
+                self.notice = Some(format!("Opened {}", file_name(&allowed.to_string_lossy())));
+            }
+            Err(error) => {
+                self.notice = Some(error);
+            }
+        }
     }
 
     fn open_models(&mut self) {
@@ -1127,13 +1187,14 @@ impl App {
     }
 
     fn refresh_models(&mut self) {
-        if self.models_rx.is_some() {
+        if self.models_rx.is_some() || !self.live {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.models_rx = Some(rx);
+        let api_base = self.config.api_base.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(stream::list_models());
+            let _ = tx.send(stream::list_models(&api_base));
         });
     }
 
@@ -1221,6 +1282,15 @@ impl App {
                 return;
             }
         };
+        let raw_count = paths.len();
+        let paths = self.config.filter_allowed_paths(paths);
+        if paths.is_empty() && raw_count > 0 {
+            self.notice = Some(format!(
+                "Blocked {raw_count} path(s) outside --root/--allow."
+            ));
+        } else if !paths.is_empty() {
+            self.notice = Some(format!("{} candidate(s).", paths.len()));
+        }
         let notes = descriptions_by_path(&text);
         let mut pictures = pictures_from_paths(paths);
         for picture in &mut pictures {
@@ -1298,7 +1368,11 @@ impl App {
             return;
         };
         let path = self.active().pictures[index].path.clone();
-        let pixels = load_preview(&path);
+        let pixels = if self.config.allow_path(&path).is_some() {
+            load_preview(&path)
+        } else {
+            None
+        };
         let picture = &mut self.active_mut().pictures[index];
         if let Some(image) = pixels.as_ref() {
             if picture.width == 0 || picture.height == 0 {
@@ -1643,6 +1717,29 @@ fn load_preview(path: &str) -> Option<image::RgbaImage> {
     ))
 }
 
+fn open_external(path: &Path) -> Result<(), String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| "Path is not valid UTF-8.".to_string())?;
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg(path);
+        command
+    } else if cfg!(target_os = "windows") {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", path]);
+        command
+    } else {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open viewer: {error}"))
+}
+
 fn paint_image(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
     if area.width < 2 || area.height < 2 {
         return;
@@ -1882,10 +1979,10 @@ mod tests {
     fn layout_keeps_prompt_beside_the_image_and_lists_paths() {
         let (mut app, dir) = scratch("layout", &[]);
         let screen = text_of(&draw(&mut app, 120, 40));
-        assert!(screen.contains("Image Paths"), "{screen}");
+        assert!(screen.contains("Candidates"), "{screen}");
         assert!(screen.contains(&dir), "{screen}");
         assert!(screen.contains("Ctrl+C: Quit"), "{screen}");
-        assert!(!screen.contains("Ctrl+O"), "{screen}");
+        assert!(screen.contains("Ctrl+O"), "{screen}");
         assert!(!screen.contains("q: Quit"), "{screen}");
         assert_eq!(app.focus, Focus::Prompt);
         assert!(screen.contains("PHOTAO"), "{screen}");
@@ -1895,7 +1992,7 @@ mod tests {
         let image = row_of(&screen, "Image View");
         let thumbnail = row_of(&screen, "Thumbnail");
         let prompt = row_of(&screen, "Prompt Input");
-        let paths = row_of(&screen, "Image Paths");
+        let paths = row_of(&screen, "Candidates");
         assert_eq!(conversations, image, "{screen}");
         assert!(thumbnail > image, "{screen}");
         assert!(chat > conversations, "{screen}");
@@ -2104,7 +2201,26 @@ mod tests {
         assert!(!screen.contains("Conversations"), "{screen}");
         assert!(!screen.contains("Prompt Input"), "{screen}");
         assert!(screen.contains("Image View — Full"), "{screen}");
-        assert!(screen.contains("Image Paths"), "{screen}");
+        assert!(screen.contains("Candidates"), "{screen}");
+    }
+
+    #[test]
+    fn reply_paths_outside_root_are_dropped() {
+        let (mut app, dir) = scratch("allow", &["one.png"]);
+        let inside = format!("{dir}/one.png");
+        let outside = "/tmp/photao-not-under-root.png".to_string();
+        app.active_mut().messages.push(Message {
+            role: Role::Ai,
+            content: format!(
+                r#"{{"images":[{{"path":"{inside}","description":"In"}},{{"path":"{outside}","description":"Out"}}]}}"#
+            ),
+            speaker: "General".to_string(),
+            sent_at: "2026-12-04 17:15".to_string(),
+        });
+        app.apply_reply_images(0, 0);
+        assert_eq!(app.active().pictures.len(), 1);
+        assert_eq!(app.active().pictures[0].path, inside);
+        assert_eq!(app.active().pictures[0].description, "In");
     }
 
     #[test]

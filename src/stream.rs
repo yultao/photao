@@ -7,8 +7,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub const API_BASE: &str = "http://localhost:9090/v1";
-
 const IMAGE_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".tif", ".tiff",
 ];
@@ -32,14 +30,13 @@ pub struct RemoteModel {
     pub name: String,
 }
 
-#[allow(dead_code)]
-pub fn list_models() -> Result<Vec<RemoteModel>, String> {
+pub fn list_models(api_base: &str) -> Result<Vec<RemoteModel>, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| error.to_string())?;
-    let url = format!("{API_BASE}/models");
+    let url = format!("{api_base}/models");
     let response = client
         .get(&url)
         .send()
@@ -89,15 +86,20 @@ struct ModelEntry {
     name: Option<String>,
 }
 
-pub fn spawn(model: String, messages: Vec<Turn>, tx: Sender<StreamMsg>) {
+pub fn spawn(api_base: String, model: String, messages: Vec<Turn>, tx: Sender<StreamMsg>) {
     std::thread::spawn(move || {
-        if let Err(error) = read_stream(&model, &messages, &tx) {
+        if let Err(error) = read_stream(&api_base, &model, &messages, &tx) {
             let _ = tx.send(StreamMsg::Error(error));
         }
     });
 }
 
-fn read_stream(model: &str, messages: &[Turn], tx: &Sender<StreamMsg>) -> Result<(), String> {
+fn read_stream(
+    api_base: &str,
+    model: &str,
+    messages: &[Turn],
+    tx: &Sender<StreamMsg>,
+) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600))
@@ -114,11 +116,12 @@ fn read_stream(model: &str, messages: &[Turn], tx: &Sender<StreamMsg>) -> Result
             .collect::<Vec<_>>(),
         "stream": true,
     });
+    let url = format!("{api_base}/chat/completions");
     let response = client
-        .post(format!("{API_BASE}/chat/completions"))
+        .post(&url)
         .json(&body)
         .send()
-        .map_err(|error| format!("Could not reach {API_BASE}/chat/completions: {error}"))?;
+        .map_err(|error| format!("Could not reach {url}: {error}"))?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
