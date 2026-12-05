@@ -1,8 +1,15 @@
-mod heartbeat;
-mod monitor;
+mod config;
 mod stream;
 mod viewer;
 
 fn main() -> std::io::Result<()> {
-    viewer::main()
+    let config = match config::Config::from_env_and_args() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("photao: {error}");
+            eprintln!("Try `photao --help`.");
+            std::process::exit(2);
+        }
+    };
+    viewer::main(config)
 }
